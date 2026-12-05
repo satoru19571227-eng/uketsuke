@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>長居植物園 歩く案内</title>
+<link rel="manifest" href="manifest.json"><meta name="theme-color" content="#14532d">
+<link rel="icon" href="../robohon-icon-192.png">
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:#14532d;color:#fff;font:18px/1.5 "BIZ UDPGothic","Noto Sans JP",Meiryo,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:12px 10px;min-height:52px;background:#fff;color:#14532d}
+button:disabled{opacity:.45}
+#top{padding:10px 16px}
+#label{font-size:16px;opacity:.9}
+#name{font-size:30px;font-weight:700;line-height:1.2}
+#dist{font-size:24px;font-weight:700;color:#fde047}
+#gps{font-size:15px}
+#gps.bad{background:#b91c1c;border-radius:8px;padding:4px 10px}
+#mapbox{flex:1;min-height:0;position:relative;background:#0f3d22}
+#map{position:absolute;inset:0;width:100%;height:100%;touch-action:manipulation}
+#zoom{position:absolute;right:10px;top:10px;box-shadow:0 1px 5px #0008}
+#credit{position:absolute;right:6px;bottom:4px;font-size:12px;background:#000a;padding:1px 6px;border-radius:4px}
+#say{position:absolute;left:8px;right:8px;bottom:26px;max-height:44%;overflow:auto;background:#fffdf5;color:#222;border-radius:14px;padding:12px 16px;box-shadow:0 2px 10px #0008}
+#say b{font-size:22px;color:#14532d}
+#bar{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;padding:10px 12px}
+.cover{position:fixed;inset:0;background:#14532d;overflow:auto;padding:24px 20px;z-index:5}
+.cover>div{max-width:520px;margin:auto}
+h1{font-size:30px;line-height:1.3;margin:0 0 12px}
+.cover li{margin-bottom:6px}
+.big{width:100%;font-size:24px;background:#fde047;color:#222;margin:12px 0}
+.sub{width:100%;background:#166534;color:#fff;border:2px solid #86efac}
+.row{display:flex;gap:10px;align-items:center;width:100%;text-align:left;margin-bottom:8px}
+.row span:first-child{flex:1}
+[hidden]{display:none!important}
+</style></head><body>
+<div id="top"><div id="label">つぎの場所</div><div id="name">―</div><div id="dist"></div><div id="gps"></div></div>
+<div id="mapbox"><canvas id="map"></canvas><button id="zoom">全体を見る</button>
+<div id="say" hidden><b id="sayname"></b><div id="saytext"></div></div>
+<div id="credit">航空写真：国土地理院　声：VOICEVOX:四国めたん</div></div>
+<div id="bar"><button id="pause" disabled>声を止める</button><button id="list">場所の一覧</button><button id="end">終わる</button></div>
+
+<div class="cover" id="start"><div>
+<h1>長居植物園<br>歩く案内</h1>
+<p>花の場所に近づくと、めたんの声で自動で説明が流れます。</p>
+<ul><li>画面は<b>つけたまま</b>歩いてください。消すと止まります。</li><li>「位置情報」を聞かれたら<b>許可</b>してください。位置はこのスマホの中だけで使い、どこにも送りません。</li><li>歩くときは、足もとと周りに気をつけてください。</li></ul>
+<button class="big" id="go" disabled>声を準備しています…</button>
+<button class="sub" id="try" disabled>家で試す（地図を押すと移動）</button>
+</div></div>
+<div class="cover" id="listbox" hidden><div><h1>場所の一覧</h1><p>押すと、その場所の説明を聞けます。</p><div id="rows"></div>
+<button class="sub" id="reset">「聞いた」印を全部消す</button><button class="big" id="close">地図に戻る</button></div></div>
+
+<script src="nagai-data.js"></script>
+<script>
+{
+const $=id=>document.getElementById(id);
+const MAX_ACC=50;                     // GPSの誤差がこれより大きいときは反応しない(m)
+const N=256*2**MAP.z, KEY='nagai_heard';
+const toPx=(la,lo)=>[(lo+180)/360*N-MAP.x0,(1-Math.asinh(Math.tan(la*Math.PI/180))/Math.PI)/2*N-MAP.y0];
+const toLL=(x,y)=>[Math.atan(Math.sinh(Math.PI*(1-2*(y+MAP.y0)/N)))*180/Math.PI,(x+MAP.x0)/N*360-180];
+const MPP=2*Math.PI*6378137*Math.cos(SPOTS[0].lat*Math.PI/180)/N;
+const today=new Date().toDateString();
+let heard=new Set();
+const loadHeard=()=>{heard=new Set(); try{const h=JSON.parse(localStorage.getItem(KEY)||'{}'); if(h.day===today) heard=new Set(h.keys)}catch(e){}};
+loadHeard();
+const save=()=>{if(practice) return; try{localStorage.setItem(KEY,JSON.stringify({day:today,keys:[...heard]}))}catch(e){}};
+const audio=new Audio(), url={};
+let me=null, lastFix=0, running=false, practice=false, watch=null, lock=null, whole=false, now=null, view=null, gpsError='';
+const img=new Image(); img.onload=()=>draw(); img.src='map.jpg';
+
+function delta(a,s){const k=Math.PI/180*6371008.8; return [(s.lon-a.lon)*k*Math.cos(a.lat*Math.PI/180),(s.lat-a.lat)*k]}
+function dist(a,s){return Math.hypot(...delta(a,s))}
+function dir(a,s){const [x,y]=delta(a,s); return ['北','北東','東','南東','南','南西','西','北西'][Math.round(Math.atan2(x,y)/(Math.PI/4)+8)%8]}
+function next(){const r=SPOTS.filter(s=>!heard.has(s.key)&&s!==now); return me?r.sort((a,b)=>dist(me,a)-dist(me,b))[0]:r[0]}
+
+function play(s){
+  now=s; $('sayname').textContent=s.name; $('saytext').textContent=s.text; $('say').hidden=false; $('say').scrollTop=0;
+  audio.src=url[s.key];
+  audio.play().then(()=>{if(s.no){heard.add(s.key);save()} buttons()}).catch(()=>{ if(now===s){stopVoice(); gpsError='声を出せませんでした。「場所の一覧」から押してください'; show()} });
+  buttons(); show();
+}
+function stopVoice(){audio.pause(); now=null; $('say').hidden=true; buttons()}
+function buttons(){$('pause').disabled=!now; $('pause').textContent=now&&audio.paused&&audio.currentTime>0?'声を続ける':'声を止める'}
+audio.onended=()=>{stopVoice(); check(); show()};
+audio.onpause=audio.onplay=buttons;
+
+function check(){
+  if(!running||!me||now||me.acc>MAX_ACC||(!practice&&Date.now()-lastFix>15000)) return;
+  const s=SPOTS.filter(s=>!heard.has(s.key)&&dist(me,s)<=s.r).sort((a,b)=>dist(me,a)-dist(me,b))[0];
+  if(s) play(s);
+}
+function onPos(p){me={lat:p.coords.latitude,lon:p.coords.longitude,acc:p.coords.accuracy}; lastFix=Date.now(); gpsError=''; check(); show()}
+function onErr(e){gpsError=e.code===1?'位置情報が許可されていません。ブラウザの設定で許可してください':'GPSを探しています。空の見える場所で少し待ってください'; show()}
+
+function show(){
+  const s=next();
+  $('label').textContent=s?`つぎの場所（聞いた数 ${heard.size}／${SPOTS.length}）`:'';
+  $('name').textContent=s?s.name:'全部の場所を聞きました';
+  if(s&&me){const d=dist(me,s); $('dist').textContent=d>3000?`約${(d/1000).toFixed(1)}km 離れています`:d<=s.r?'この近くです':`${dir(me,s)}へ 約${Math.round(d/5)*5}m`} else $('dist').textContent='';
+  let t='',bad=false;
+  if(practice) t='家で試しています。地図を押した所へ移動します';
+  else if(gpsError){t=gpsError;bad=true}
+  else if(running&&(!me||Date.now()-lastFix>15000)){t='GPSを探しています…';bad=!!me}
+  else if(me){t=`GPSの誤差 約${Math.round(me.acc)}m`; if(me.acc>MAX_ACC){t+='（大きいので、自動の案内は待っています）';bad=true}}
+  $('gps').textContent=t; $('gps').className=bad?'bad':''; draw();
+}
+function draw(){
+  const c=$('map'),W=c.clientWidth,H=c.clientHeight,q=devicePixelRatio||1; if(!W||!H) return;
+  if(c.width!==Math.round(W*q)||c.height!==Math.round(H*q)){c.width=Math.round(W*q);c.height=Math.round(H*q)}
+  const g=c.getContext('2d'); g.setTransform(q,0,0,q,0,0); g.clearRect(0,0,W,H);
+  const P=SPOTS.map(s=>toPx(s.lat,s.lon)), m=me&&toPx(me.lat,me.lon), inMap=m&&m[0]>0&&m[1]>0&&m[0]<MAP.w&&m[1]<MAP.h;
+  let k,cx,cy;
+  if(inMap&&!whole){k=Math.min(W,H)/(220/MPP);[cx,cy]=m}
+  else{const X=P.map(p=>p[0]),Y=P.map(p=>p[1]),x0=Math.min(...X),x1=Math.max(...X),y0=Math.min(...Y),y1=Math.max(...Y),b=160; k=Math.min(W/(x1-x0+b),H/(y1-y0+b)); cx=(x0+x1)/2; cy=(y0+y1)/2}
+  // 説明の枠が出ている間は、枠にかくれない所の真ん中に現在地を置く
+  if(!$('say').hidden&&!whole&&inMap) cy+=($('say').offsetHeight+26)/2/k;
+  view={k,cx,cy,W,H};
+  const at=([x,y])=>[(x-cx)*k+W/2,(y-cy)*k+H/2];
+  if(img.complete&&img.naturalWidth){const [x,y]=at([0,0]); g.drawImage(img,x,y,MAP.w*k,MAP.h*k)}
+  const n=next();
+  if(inMap&&n){g.strokeStyle='#fde047';g.lineWidth=5;g.setLineDash([10,8]);g.beginPath();g.moveTo(...at(m));g.lineTo(...at(toPx(n.lat,n.lon)));g.stroke();g.setLineDash([])}
+  g.textAlign='center';g.lineJoin='round'; const put=[];
+  SPOTS.forEach((s,i)=>{const [x,y]=at(P[i]),done=heard.has(s.key),col=s===now?'#ef4444':done?'#9ca3af':s===n?'#eab308':'#3b82f6';
+    g.beginPath();g.arc(x,y,s.r/MPP*k,0,7);g.fillStyle=col+'66';g.fill();g.strokeStyle=col;g.lineWidth=3;g.stroke();
+    const t=(done?'✓ ':'')+s.name; g.font='700 '+(whole||!inMap?13:17)+'px "BIZ UDPGothic","Noto Sans JP",Meiryo,sans-serif'; const w=g.measureText(t).width/2+4, R=s.r/MPP*k, onScreen=x>-R&&x<W+R, tx=onScreen?Math.max(w,Math.min(W-w,x)):x;
+    // 名前は円の中・上・下の順に、ほかの名前とぶつからない所へ置く
+    const ty=[y+5,y-R-6,y+R+16,y-R-24].find(v=>!put.some(p=>Math.abs(p[0]-tx)<p[2]+w&&Math.abs(p[1]-v)<18))??y+5; put.push([tx,ty,w]);
+    g.strokeStyle='#000';g.lineWidth=4;g.strokeText(t,tx,ty);g.fillStyle='#fff';g.fillText(t,tx,ty)});
+  if(inMap){const [x,y]=at(m); g.beginPath();g.arc(x,y,Math.max(0,me.acc)/MPP*k,0,7);g.fillStyle='#38bdf833';g.fill(); g.beginPath();g.arc(x,y,11,0,7);g.fillStyle='#0284c7';g.fill();g.strokeStyle='#fff';g.lineWidth=4;g.stroke()}
+}
+async function keepOn(){try{if(running&&'wakeLock' in navigator&&document.visibilityState==='visible') lock=await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',keepOn);
+function begin(p){
+  practice=p; running=true; p?heard=new Set():loadHeard(); me=p?{lat:SPOTS[0].lat-.0007,lon:SPOTS[0].lon-.0004,acc:5}:null; gpsError=''; whole=p; label();
+  $('start').hidden=true; keepOn(); play({key:'start',name:'案内を始めます',text:'花の場所に近づくと、説明が流れます。画面はつけたまま、足もとに気をつけて歩いてください。'});
+  if(!p){ if(navigator.geolocation) watch=navigator.geolocation.watchPosition(onPos,onErr,{enableHighAccuracy:true,maximumAge:0,timeout:20000}); else{gpsError='このブラウザでは位置を調べられません';show()} }
+}
+const label=()=>{$('zoom').textContent=whole?'近くを見る':'全体を見る'};
+$('go').onclick=()=>begin(false); $('try').onclick=()=>begin(true);
+$('zoom').onclick=()=>{whole=!whole;label();draw()};
+$('pause').onclick=()=>{if(now) audio.paused?audio.play():audio.pause()};
+$('end').onclick=()=>{running=false; if(watch!==null) navigator.geolocation.clearWatch(watch); watch=null; stopVoice(); lock&&lock.release().catch(()=>{}); lock=null; me=null; $('start').hidden=false};
+$('map').onclick=e=>{if(!practice||!view)return; const r=$('map').getBoundingClientRect(),[la,lo]=toLL((e.clientX-r.left-view.W/2)/view.k+view.cx,(e.clientY-r.top-view.H/2)/view.k+view.cy); me={lat:la,lon:lo,acc:5}; check(); show()};
+function rows(){$('rows').replaceChildren(...SPOTS.map(s=>{const b=document.createElement('button'),a=document.createElement('span'),c=document.createElement('span'); b.className='row'; a.textContent=`${s.no} ${s.name}`; c.textContent=heard.has(s.key)?'✓ 聞いた':'▶'; b.append(a,c); b.onclick=()=>{$('listbox').hidden=true;play(s)}; return b}))}
+$('list').onclick=()=>{rows();$('listbox').hidden=false}; $('close').onclick=()=>{$('listbox').hidden=true};
+$('reset').onclick=()=>{heard.clear();save();rows();show()};
+setInterval(()=>{if(running){check();show()}},3000);
+new ResizeObserver(draw).observe($('mapbox'));
+async function load(){
+  const keys=['start',...SPOTS.map(s=>s.key)]; let n=0;
+  try{ for(const k of keys){const r=await fetch(`audio/${k}.mp3`); if(!r.ok) throw 0; url[k]=URL.createObjectURL(await r.blob()); $('go').textContent=`声を準備しています… ${++n}／${keys.length}`}
+    $('go').textContent='案内を始める'; $('go').disabled=$('try').disabled=false; $('go').onclick=()=>begin(false);
+  }catch(e){$('go').textContent='声を読み込めません。押してやり直す'; $('go').disabled=false; $('go').onclick=()=>{$('go').disabled=true;load()}}
+}
+(async()=>{ if('serviceWorker' in navigator){try{await navigator.serviceWorker.register('sw.js'); await Promise.race([navigator.serviceWorker.ready,new Promise(r=>setTimeout(r,3000))])}catch(e){}} load(); show() })();
+}
+</script></body></html>
